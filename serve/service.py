@@ -113,12 +113,18 @@ class Service:
     def model_entry(self) -> dict:
         """This model's row in /v1/models."""
         value = "loading" if self.loading else "loaded" if self.loaded() else "unloaded"
+        ctx = (self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+               or getattr(self.engine, "configured_ctx", 0))
         return {"id": self.model, "object": "model", "created": int(self.started_at), "owned_by": "basalt",
                 "source": "preset",
                 "status": {"value": value},
                 "asleep": getattr(self.engine, "asleep", False) is True,
-                "meta": {"n_ctx": self.engine.max_context or getattr(self.engine, "known_ctx", 0)
-                         or getattr(self.engine, "configured_ctx", 0)},
+                # Clients that size a prompt from the listing (DSH, OpenAI SDKs) read these, not meta.n_ctx.
+                "context_length": ctx,
+                "max_input_tokens": ctx,
+                "max_output_tokens": min(49152, ctx),
+                "limit": {"context": ctx, "output": min(49152, ctx)},
+                "meta": {"n_ctx": ctx},
                 "architecture": {"input_modalities": ["text", "image"] + (["video"] if self.video_on() else [])
                                  if self.vision is not None else ["text"],
                                  "output_modalities": ["text"]}}
