@@ -27,6 +27,7 @@
 
 #include "basalt/core/expert_source.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/models/qwen4exp/decode/phase_sampler.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
@@ -114,6 +115,31 @@ DecodeEvents& decode_events();
 class Verifier {
 public:
     static constexpr uint64_t kBatchGraphBytes = 28ull << 20;   ///< room budget for one row count's window and commit graphs
+    static constexpr int kBatchGraphDense = 32;                 ///< exact batch graphs for R = 1..32
+    static constexpr int kBatchGraphMid = 64, kBatchGraphMidStep = 8;   ///< step 8 for R = 33..64 (40..64)
+    static constexpr int kBatchGraphStep = 16;                  ///< step 16 for R > 64 (80..max_t)
+    /// Bucketed graph row count for an R-row zero-doorbell batch window: exact up to 32, step 8 up to 64, step 16 past 64.
+    static constexpr int batch_graph_bucket(int R, int max_t) {
+        if (R <= kBatchGraphDense) return R;
+        const int step = R <= kBatchGraphMid ? kBatchGraphMidStep : kBatchGraphStep;
+        const int rounded = ((R + step - 1) / step) * step;
+        return rounded < max_t ? rounded : max_t;
+    }
+    /// Number of distinct bucketed batch graph row counts in [1, max_t].
+    static constexpr int batch_graph_count(int max_t) {
+        if (max_t <= 0) return 0;
+        int n = 0, prev = 0;
+        for (int r = 1; r <= max_t; ++r) {
+            const int b = batch_graph_bucket(r, max_t);
+            if (b != prev) { ++n; prev = b; }
+        }
+        return n;
+    }
+    /// Graph row count for an R-row batch window: zero-doorbell windows round up to a bucketed count (padded with masked
+    /// rows) so un-trimmed counts reuse the warmed graphs; doorbell windows stay exact so CPU experts never run on padding.
+    int batch_graph_rows(int R) const {
+        return ar_on() ? batch_graph_bucket(R, max_t_) : R;
+    }
     uint64_t batch_graph_charge() const;
     /// Called before a batch window's graphs are captured (they take device memory): the engine makes `bytes` of room above
     /// its reserve, as the elastic KV does, or says why not. Null: no room is made.
@@ -210,6 +236,7 @@ public:
     /// parameters would otherwise be baked forever - so this can change between requests freely.
     void set_sampling(const basalt::kernels::SamplerParams& sp) {
         sampling_ = sp;   // row t of a window at pos0 draws Philox(seed, pos0 + t): see run()
+        phase_.reset(sp.think_temperature, sp.think_close_id, sp.think_close_seq, sp.think_close_seq_n);
         sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
         if (next_) next_->set_sampling(sp);
     }
@@ -224,11 +251,13 @@ public:
     /// clears it.  Applies to this verifier's own sampling only: the drafter never sees it.  Call before set_sampling;
     /// copied to the final stage's device only when it changed.
     bool set_logit_bias(const std::vector<float>& bias, std::string& err);
-    /// Draws row `t` of the window just run again, with `bias` (one float per vocabulary entry, -inf bans) in place of
-    /// the request's logit_bias; the penalties, the filters and the position's draw are the window's own. `pos0` is the
-    /// window's first position; a batch window's row ignores it and draws with its own slot's sampling and position.
-    /// The token is in `token`; the window's other rows are untouched.
-    bool resample_row(int t, int64_t pos0, const std::vector<float>& bias, int32_t& token, std::string& err);
+    /// Draws row `t` of the window just run again under optional packed allow bitmask `allow_mask` (`n_words` uint32_t
+    /// words; bit 0 bans) and optional per-token `bias` (`n_vocab` floats, overriding the request's logit_bias for this
+    /// draw when non-null), keeping penalties, filters and position draw. `pos0` is the window's first position; a
+    /// batch window's row ignores it and draws with its own slot's sampling and position. The token is in `token`; the
+    /// window's other rows are untouched.
+    bool resample_row(int t, int64_t pos0, const uint32_t* allow_mask, size_t n_words, const float* bias, int32_t& token,
+                      std::string& err);
 
     /// The penalty histories for `sampling_.penalty_last_n`: ONE ROW PER WINDOW ROW, T rows of `history_len` int32
     /// slots at that stride (`basalt::kernels::penalty_rows` builds them), most recent token LAST, unused front slots
@@ -381,6 +410,8 @@ public:
     }
     void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp) {
         if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
+        // a phased request runs one slot (the loop adapter does too): the last request's split is the active one
+        phase_.reset(sp.think_temperature, sp.think_close_id, sp.think_close_seq, sp.think_close_seq_n);
         if (next_) next_->set_slot_sampling(slot, sp);
     }
     /// The next batch window's penalty histories: one row of `len` int32 per window row (penalty_rows), on the last
@@ -430,6 +461,7 @@ public:
     void set_wait_event(cudaEvent_t e) { wait_ev_ = e; }
     /// The block drafter's taps: once the attention read of layer l + 1 has completed layer l (one of `layers`, slot k),
     /// the mean of each window row's streams goes to taps + r * ld + k * n_embd.  Set before the windows are captured.
+    /// The last layer of `layers` (the model's last) reads the final norm's mix instead (the head's read).
     void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers) {
         df_taps_ = taps;
         df_ld_ = ld;
@@ -443,6 +475,8 @@ public:
     /// `f` runs on the calling thread of the next solo `run`, right after its graph is launched (once), when that graph
     /// records the taps event: a window that leaves the zero-doorbell graph drops it, and nothing ran early.
     void set_taps_hook(std::function<void()> f) { taps_hook_ = std::move(f); }
+    /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
+    void set_dmtp_taps(float* taps, int64_t ld, std::vector<int> layers) { set_dflash2_taps(taps, ld, std::move(layers)); }
     static uint64_t pair_snapshot_bytes(const ModelGeometry& g, const SessionState& ss, int64_t lb, int64_t le);
     /// `guess` runs once this window's stage 0 has served its last ring: it writes the next window's tokens to `tokb` and
     /// returns their count, or 0 for no guess (then this is `run`).  `tb` gets that count.
@@ -616,6 +650,7 @@ private:
         s.temperature = 0.0f;
         return s;
     }();   ///< greedy by default; per-request via set_sampling
+    basalt::models::qwen4exp::PhaseSampler phase_;   ///< per-phase sampling (thinking temperature until the `</think>` token)
     const int32_t* hist_d_ = nullptr;   // penalty-history row (set_history); null = no penalties apply
     int hist_len_ = 0;
     int head_from_ = 0;
@@ -629,7 +664,8 @@ private:
     bool draft_probe_ = false;           ///< set_draft_probe
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;
-    float* row_bias_device_ = nullptr;   ///< resample_row's bias
+    float* row_bias_device_ = nullptr;      ///< resample_row's per-row bias override (e.g. ScriptGuard)
+    uint32_t* row_mask_device_ = nullptr;   ///< resample_row's packed allow bitmask
     float* lp_buf_ = nullptr;            ///< row_logprobs: its scratch, kLogprobStride floats a row, then the picks
     size_t lp_cap_ = 0;                  ///< its rows
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
@@ -676,6 +712,7 @@ private:
     const NativeHead* head_ = nullptr;
     int max_t_ = 0;
     int last_t_ = 0;
+    int last_cap_ = 0;   // captured row count of the last batch window (may round up from last_t_)
     int64_t last_pos0_ = 0;
     int32_t last_tokens_[basalt::kernels::kVerifyMaxT] = {};
     int64_t n_vocab_ = 0;
@@ -816,9 +853,13 @@ private:
     static constexpr int64_t kPcieGroupRows = 4;                  // the PCIe call's groups side by side (of <= 16)
     uint8_t* hit_xq_ = nullptr;
     uint8_t* nat_xq_ = nullptr;   // q8_1 activations for a native pack's grouped experts
-    uint16_t* xh16_ = nullptr;    // f16 activation rows for a wide window's tensor-core experts (tile_layer)
-    // the zero-doorbell graph's routed experts of layer l on tensor cores (kernels/moe_ffn.hpp's tiles): NVFP4 at 2048 x 512
-    bool tile_layer(int64_t l) const;
+    uint16_t* xh16_ = nullptr;    // f16 (NVFP4) or bf16 (MXFP8) activation rows for the tensor-core experts (tile_type)
+    // the format of layer l's routed experts when this card runs them on tensor cores (kernels/moe_ffn.hpp's tiles, 2048 x
+    // 512), 0 when it does not: NVFP4 (40) in the zero-doorbell graph; MXFP8 (46) in every window, the tiles being its
+    // decode kernels (the device-planned tail's and the host-planned windows' groups too)
+    int tile_type(int64_t l) const;
+    // the zero-doorbell graph's routed experts of layer l on the tiles
+    bool tile_layer(int64_t l) const { return ar_on() && tile_type(l) != 0; }
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
@@ -884,6 +925,12 @@ private:
     void* ple_q8_ = nullptr;     // a native PLE key's q8_1 rows: native_q8_1_bytes(N, T)
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
 };
+
+static_assert(Verifier::batch_graph_bucket(1, 256) == 1 && Verifier::batch_graph_bucket(32, 256) == 32);
+static_assert(Verifier::batch_graph_bucket(33, 256) == 40 && Verifier::batch_graph_bucket(64, 256) == 64);
+static_assert(Verifier::batch_graph_bucket(65, 256) == 80 && Verifier::batch_graph_bucket(255, 256) == 256);
+static_assert(Verifier::batch_graph_bucket(65, 70) == 70 && Verifier::batch_graph_count(16) == 16);
+static_assert(Verifier::batch_graph_count(64) == 36 && Verifier::batch_graph_count(128) == 40 && Verifier::batch_graph_count(256) == 48);
 
 /// The loaded hc8 table (model_file.hpp) has a copy of `name` of this shape.
 bool hc8_table_has(const std::string& name, int rows, int cols);
