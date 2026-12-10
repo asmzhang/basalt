@@ -4,12 +4,7 @@ name: ui-screenshot
 # description or in one of its author's comments. Without one, the bot comments once; once a screenshot is there, that
 # comment is removed. Only metadata is read through the API; nothing from the pull request is checked out or run.
 on:
-  pull_request_target:
-    types: [opened, edited, synchronize, reopened]
-    paths:
-      - "serve/web/**"
-  issue_comment:
-    types: [created, edited]
+  workflow_dispatch:
 
 permissions: {}
 

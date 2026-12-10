@@ -5,22 +5,7 @@ name: ci
 # C++/CUDA/CMake file, a test, a tool a CPU test runs, or the CI files themselves. Fork pull requests get a read-only token and no secrets (none are used).
 # No GPU is available: the engine is compiled for sm_120 and only the `cpu`-labelled tests run.
 on:
-  pull_request:
-    paths-ignore:
-      - "docs/**"
-      - "**.md"
-      - "tools/check_benchmarks.py"
-      - ".github/workflows/community.yml"
-  push:
-    branches: [main]
-    paths-ignore:
-      - "docs/**"
-      - "**.md"
-      - "tools/check_benchmarks.py"
-      - ".github/workflows/community.yml"
   workflow_dispatch:
-  schedule:
-    - cron: "17 5 * * *"   # keeps the compiler caches from expiring
 
 permissions:
   contents: read

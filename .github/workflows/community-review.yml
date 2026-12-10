@@ -4,10 +4,7 @@ name: community review
 # gate passed, then labels, a comment or a squash merge. The privileged context never runs anything from the PR:
 # it checks out the base commit and reads the PR's run files as data through the API. See docs/ci/community-automerge.md.
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "docs/community/**"
+  workflow_dispatch:
 
 permissions: {}
 

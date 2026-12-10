@@ -8,8 +8,6 @@ name: close inactive
 # not used. Issues labelled keep-open, issues an open pull request of this repo references (read from the issue's timeline,
 # not from its status, which a closed pull request can leave at In progress), and pull requests are left alone.
 on:
-  schedule:
-    - cron: "41 6 * * *"
   workflow_dispatch:
     inputs:
       dry_run:

@@ -8,8 +8,6 @@ name: release
 # Releases made with the workflow's own GITHUB_TOKEN do not start workflows; create them with a user token (`gh release`). A
 # publish by this workflow therefore starts the announcement itself (workflow_dispatch is the one trigger the token may use).
 on:
-  release:
-    types: [created]
   workflow_dispatch:
     inputs:
       tag:
